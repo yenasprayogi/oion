@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sistem Absensi Desa Sukajaya</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/html5-qrcode"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.5/dist/JsBarcode.all.min.js"></script>
+    
+    <!-- Firebase SDK -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-app.js";
+        import { getFirestore, collection, doc, setDoc, getDoc, onSnapshot, query, addDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-firestore.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-auth.js";
+
+        // Konfigurasi Firebase (Otomatis terisi oleh environment)
+        const firebaseConfig = JSON.parse(__firebase_config);
+        const app = initializeApp(firebaseConfig);
+        const db = getFirestore(app);
+        const auth = getAuth(app);
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'absensi-pegawai-cloud';
+
+        // State Global
+        window.db = db;
+        window.appId = appId;
+        window.currentUser = null;
+
+        // Auth Anonymous agar bisa akses Firestore
+        signInAnonymously(auth).catch(err => console.error("Auth Error:", err));
+        onAuthStateChanged(auth, (user) => { window.currentUser = user; });
+
+        // Expose functions to window for HTML buttons
+        window.saveEmployeeToCloud = async (empData) => {
+            if (!window.currentUser) return;
+            await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'employees', empData.id), empData);
+        };
+
+        window.addAttendanceToCloud = async (logData) => {
+            if (!window.currentUser) return;
+            await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'attendance'), {
+                ...logData,
+                createdAt: serverTimestamp()
+            });
+        };
+
+        // Listeners for Real-time Data
+        onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', 'employees'), (snapshot) => {
+            const emps = [];
+            snapshot.forEach(doc => emps.push(doc.data()));
+            window.employees = emps;
+            window.renderEmployeeList();
+        });
+
+        onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', 'attendance'), (snapshot) => {
+            const logs = [];
+            snapshot.forEach(doc => logs.push(doc.data()));
+            // Sort by timestamp (manual logic because we can't use complex query)
+            window.attendance = logs.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+            window.renderAttendanceList();
+        });
+    </script>
+
+    <style>
+        .tab-content { display: none; }
+        .active-tab { display: block; }
+        #reader { background: #f3f4f6; position: relative; overflow: hidden; border-radius: 0.75rem; }
+        .modal { background-color: rgba(0,0,0,0.6); backdrop-filter: blur(4px); }
+    </style>
+</head>
+<body class="bg-slate-50 min-h-screen font-sans text-slate-900">
+
+    <nav class="bg-indigo-700 text-white shadow-xl sticky top-0 z-40">
+        <div class="container mx-auto px-4 py-4 flex justify-between items-center">
+            <h1 class="text-xl font-black tracking-tight flex items-center gap-2">
+                <span class="bg-white text-indigo-700 p-1 rounded">☁️</span> CLOUD ABSENSI
+            </h1>
+            <div class="flex gap-2 sm:gap-6 text-sm font-medium">
+                <button onclick="showTab('absensi')" class="hover:text-indigo-200 transition">Scan</button>
+                <button onclick="showTab('laporan')" class="hover:text-indigo-200 transition">Laporan</button>
+                <button onclick="showTab('pegawai')" class="hover:text-indigo-200 transition">Pegawai</button>
+            </div>
+        </div>
+    </nav>
+
+    <main class="container mx-auto px-4 py-8">
+        <!-- TAB 1: SCAN -->
+        <section id="absensi" class="tab-content active-tab">
+            <div class="max-w-xl mx-auto bg-white p-8 rounded-2xl shadow-xl border border-slate-100">
+                <div class="text-center mb-6">
+                    <h2 class="text-2xl font-bold text-slate-800">Scan Barcode Anda</h2>
+                    <p class="text-slate-500 text-sm">Arahkan barcode pegawai ke kamera</p>
+                </div>
+                
+                <div id="reader" class="mb-6 aspect-square flex items-center justify-center border-2 border-dashed border-slate-200">
+                    <div class="text-center p-6">
+                        <button id="btn-start" onclick="startScanner()" class="bg-indigo-600 hover:bg-indigo-700 text-white px-8 py-3 rounded-xl font-bold shadow-lg transition-all transform hover:scale-105">
+                            Nyalakan Kamera
+                        </button>
+                    </div>
+                </div>
+
+                <button id="btn-stop" onclick="stopScanner()" class="hidden w-full bg-slate-200 hover:bg-slate-300 text-slate-700 py-3 rounded-xl font-bold transition mb-4">
+                    Matikan Kamera
+                </button>
+                
+                <div id="scan-result" class="p-4 rounded-xl hidden text-center font-bold animate-pulse"></div>
+            </div>
+        </section>
+
+        <!-- TAB 2: LAPORAN -->
+        <section id="laporan" class="tab-content">
+            <div class="bg-white p-6 rounded-2xl shadow-xl border border-slate-100">
+                <div class="flex flex-col sm:flex-row justify-between items-center gap-4 mb-6">
+                    <h2 class="text-2xl font-bold text-slate-800">Riwayat Kehadiran (Cloud)</h2>
+                    <button onclick="exportToExcel()" class="bg-emerald-600 hover:bg-emerald-700 text-white px-6 py-2 rounded-lg font-bold flex items-center gap-2 shadow-md transition">
+                        📥 Download Excel
+                    </button>
+                </div>
+                <div class="overflow-x-auto">
+                    <table class="w-full text-left">
+                        <thead>
+                            <tr class="border-b-2 border-slate-100 text-slate-400 text-xs uppercase tracking-wider">
+                                <th class="p-4">Waktu</th>
+                                <th class="p-4">Nama Pegawai</th>
+                                <th class="p-4">Aktivitas</th>
+                                <th class="p-4">Status</th>
+                            </tr>
+                        </thead>
+                        <tbody id="attendance-list" class="divide-y divide-slate-50"></tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- TAB 3: DATA PEGAWAI -->
+        <section id="pegawai" class="tab-content">
+            <div class="grid lg:grid-cols-5 gap-8">
+                <div class="lg:col-span-2 bg-white p-8 rounded-2xl shadow-xl border border-slate-100 h-fit sticky top-24">
+                    <h2 class="text-xl font-bold mb-6 text-slate-800">Registrasi Pegawai</h2>
+                    <form id="pegawai-form" class="space-y-4">
+                        <div class="space-y-1">
+                            <label class="text-xs font-bold text-slate-500 uppercase">ID Pegawai (Unique)</label>
+                            <input type="text" id="p-id" placeholder="Contoh: EMP-2024-001" required class="w-full bg-slate-50 border-0 rounded-xl p-3 focus:ring-2 focus:ring-indigo-500 outline-none">
+                        </div>
+                        <div class="space-y-1">
+                            <label class="text-xs font-bold text-slate-500 uppercase">Nama Lengkap</label>
+                            <input type="text" id="p-nama" required class="w-full bg-slate-50 border-0 rounded-xl p-3 focus:ring-2 focus:ring-indigo-500 outline-none">
+                        </div>
+                        <div class="space-y-1">
+                            <label class="text-xs font-bold text-slate-500 uppercase">Jabatan</label>
+                            <input type="text" id="p-jabatan" required class="w-full bg-slate-50 border-0 rounded-xl p-3 focus:ring-2 focus:ring-indigo-500 outline-none">
+                        </div>
+                        <button type="submit" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white py-4 rounded-xl font-bold shadow-lg transition-all">
+                            Simpan ke Cloud
+                        </button>
+                    </form>
+                </div>
+                <div class="lg:col-span-3 bg-white p-8 rounded-2xl shadow-xl border border-slate-100">
+                    <h2 class="text-xl font-bold mb-6 text-slate-800">Database Pegawai</h2>
+                    <div class="grid sm:grid-cols-2 gap-4" id="list-pegawai"></div>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <!-- Modal Barcode -->
+    <div id="barcode-modal" class="fixed inset-0 modal z-50 hidden flex items-center justify-center p-4">
+        <div class="bg-white rounded-3xl shadow-2xl max-w-sm w-full p-8 text-center transform transition-all scale-110">
+            <div class="w-16 h-1 bg-slate-200 mx-auto rounded-full mb-6"></div>
+            <h3 class="text-xl font-black text-slate-800 mb-2">ID BARCODE GENERATED</h3>
+            <div class="bg-slate-50 p-6 rounded-2xl mb-6 flex justify-center border-2 border-dashed border-indigo-100">
+                <svg id="barcode-canvas"></svg>
+            </div>
+            <p id="barcode-info" class="font-bold text-indigo-600 mb-8"></p>
+            <div class="flex gap-3">
+                <button onclick="closeBarcodeModal()" class="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-600 font-bold py-3 rounded-xl transition">Tutup</button>
+                <button onclick="window.print()" class="flex-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3 rounded-xl shadow-lg transition">Cetak</button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        window.employees = [];
+        window.attendance = [];
+        let html5QrCode = null;
+
+        function showTab(tabName) {
+            if (tabName !== 'absensi') stopScanner();
+            document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active-tab'));
+            document.getElementById(tabName).classList.add('active-tab');
+        }
+
+        async function startScanner() {
+            const btnStart = document.getElementById('btn-start');
+            const btnStop = document.getElementById('btn-stop');
+            const readerEl = document.getElementById('reader');
+
+            try {
+                html5QrCode = new Html5Qrcode("reader");
+                const config = { fps: 15, qrbox: { width: 250, height: 250 } };
+                
+                await html5QrCode.start({ facingMode: "environment" }, config, (decodedText) => {
+                    processAttendance(decodedText);
+                });
+
+                btnStart.classList.add('hidden');
+                btnStop.classList.remove('hidden');
+                btnStop.disabled = false;
+                readerEl.classList.remove('border-dashed');
+            } catch (err) {
+                console.error("Kamera Error:", err);
+            }
+        }
+
+        async function stopScanner() {
+            if (html5QrCode && html5QrCode.getState() === 2) {
+                await html5QrCode.stop();
+                document.getElementById('btn-start').classList.remove('hidden');
+                document.getElementById('btn-stop').classList.add('hidden');
+                document.getElementById('reader').innerHTML = `<div class="text-center p-6"><button id="btn-start" onclick="startScanner()" class="bg-indigo-600 hover:bg-indigo-700 text-white px-8 py-3 rounded-xl font-bold shadow-lg transition-all">Nyalakan Kamera</button></div>`;
+            }
+        }
+
+        async function processAttendance(id) {
+            const employee = window.employees.find(e => e.id === id);
+            const statusMsg = document.getElementById('scan-result');
+            
+            if (!employee) {
+                showStatus("ID Tidak Terdaftar!", "red");
+                return;
+            }
+
+            const now = new Date();
+            const hour = now.getHours();
+            const timeStr = now.getHours().toString().padStart(2, '0') + ":" + now.getMinutes().toString().padStart(2, '0');
+            const dateStr = now.toLocaleDateString('id-ID');
+
+            // Logika Satu Kali Absen (Kunci Absensi)
+            // Cek apakah sudah pernah absen di blok waktu yang sama hari ini
+            const isMorning = hour < 12;
+            const periodLabel = isMorning ? "MASUK (Pagi)" : "PULANG (Sore)";
+            
+            const alreadyAbsen = window.attendance.find(a => 
+                a.id === id && 
+                a.date === dateStr && 
+                ((isMorning && a.hour < 12) || (!isMorning && a.hour >= 12))
+            );
+
+            if (alreadyAbsen) {
+                showStatus(`Anda sudah absen ${periodLabel} hari ini!`, "orange");
+                return;
+            }
+
+            // Simpan ke Cloud
+            const logData = {
+                id: employee.id,
+                name: employee.nama,
+                time: timeStr,
+                date: dateStr,
+                hour: hour,
+                type: isMorning ? "Masuk" : "Pulang",
+                remark: isMorning ? (hour > 8 ? "Terlambat" : "Tepat Waktu") : (hour < 16 ? "Pulang Cepat" : "Selesai Tugas")
+            };
+
+            await window.addAttendanceToCloud(logData);
+            showStatus(`Berhasil Absen ${logData.type}: ${employee.nama}`, "green");
+        }
+
+        function showStatus(text, color) {
+            const el = document.getElementById('scan-result');
+            const colors = {
+                red: "bg-red-100 text-red-700 border-red-200",
+                green: "bg-emerald-100 text-emerald-700 border-emerald-200",
+                orange: "bg-amber-100 text-amber-700 border-amber-200"
+            };
+            el.className = `p-4 rounded-xl border text-center font-bold ${colors[color]}`;
+            el.innerText = text;
+            el.classList.remove('hidden');
+            setTimeout(() => el.classList.add('hidden'), 4000);
+        }
+
+        // Form Pegawai
+        document.getElementById('pegawai-form').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const id = document.getElementById('p-id').value.trim();
+            const nama = document.getElementById('p-nama').value;
+            const jabatan = document.getElementById('p-jabatan').value;
+
+            if (window.employees.some(emp => emp.id === id)) {
+                alert("ID Pegawai sudah ada!");
+                return;
+            }
+
+            const empData = { id, nama, jabatan };
+            await window.saveEmployeeToCloud(empData);
+            e.target.reset();
+            generateBarcode(id, nama);
+        });
+
+        // UI Renders
+        window.renderEmployeeList = () => {
+            const container = document.getElementById('list-pegawai');
+            container.innerHTML = window.employees.map(emp => `
+                <div class="p-5 border border-slate-100 rounded-2xl bg-slate-50 hover:bg-white hover:shadow-md transition group">
+                    <p class="font-black text-slate-800">${emp.nama}</p>
+                    <p class="text-[10px] text-slate-400 font-bold uppercase mb-3">${emp.jabatan} | ${emp.id}</p>
+                    <button onclick="generateBarcode('${emp.id}', '${emp.nama}')" class="text-xs font-bold text-indigo-600 hover:text-indigo-800 flex items-center gap-1">
+                        🆔 Lihat Barcode
+                    </button>
+                </div>
+            `).join('') || '<div class="col-span-full text-center py-10 text-slate-400 italic">Belum ada data pegawai di Cloud</div>';
+        };
+
+        window.renderAttendanceList = () => {
+            const container = document.getElementById('attendance-list');
+            container.innerHTML = window.attendance.map(log => `
+                <tr class="group hover:bg-slate-50 transition">
+                    <td class="p-4"><span class="font-bold block">${log.time}</span><span class="text-[10px] text-slate-400">${log.date}</span></td>
+                    <td class="p-4 font-medium text-slate-700">${log.name}</td>
+                    <td class="p-4 text-xs font-black uppercase text-slate-400">${log.type}</td>
+                    <td class="p-4">
+                        <span class="px-3 py-1 rounded-full text-[10px] font-bold uppercase ${log.remark === 'Tepat Waktu' || log.remark === 'Selesai Tugas' ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'}">
+                            ${log.remark}
+                        </span>
+                    </td>
+                </tr>
+            `).join('') || '<tr><td colspan="4" class="text-center py-20 text-slate-300 italic font-medium">Tidak ada aktivitas absensi di Cloud</td></tr>';
+        };
+
+        function generateBarcode(id, nama) {
+            document.getElementById('barcode-modal').classList.remove('hidden');
+            document.getElementById('barcode-info').innerText = `${nama} (${id})`;
+            JsBarcode("#barcode-canvas", id, { format: "CODE128", width: 2, height: 60, displayValue: true });
+        }
+
+        function closeBarcodeModal() { document.getElementById('barcode-modal').classList.add('hidden'); }
+
+        function exportToExcel() {
+            const ws = XLSX.utils.json_to_sheet(window.attendance.map(l => ({ Tanggal: l.date, Jam: l.time, Nama: l.name, Tipe: l.type, Status: l.remark })));
+            const wb = XLSX.utils.book_new();
+            XLSX.utils.book_append_sheet(wb, ws, "Laporan Cloud");
+            XLSX.writeFile(wb, `Laporan_Absensi_Cloud_${new Date().toISOString().split('T')[0]}.xlsx`);
+        }
+    </script>
+</body>
+</html>
